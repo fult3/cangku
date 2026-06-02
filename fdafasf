@@ -1,0 +1,203 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Reality SNI Candidate Tester
+# 用于测试候选域名的 TLS 握手时间，辅助选择 VLESS Reality 的 server_name / SNI。
+#
+# Usage:
+#   bash sni-reality-test.sh
+#
+# Optional:
+#   bash sni-reality-test.sh domains.txt
+#
+# domains.txt 格式：
+#   每行一个域名
+#   支持空行
+#   支持 # 注释
+
+TIMEOUT="${TIMEOUT:-8}"
+CONNECT_TIMEOUT="${CONNECT_TIMEOUT:-5}"
+
+DEFAULT_DOMAINS="
+res.cdn.office.net
+aadcdn.msftauth.net
+assets-www.xbox.com
+www.bing.com
+www.microsoft.com
+a0.awsstatic.com
+docs.aws.amazon.com
+d2c.aws.amazon.com
+vs.aws.amazon.com
+www.cloudflare.com
+cdnjs.cloudflare.com
+cdn.shopify.com
+js.stripe.com
+m.stripe.com
+github.com
+github.githubassets.com
+avatars.githubusercontent.com
+objects.githubusercontent.com
+www.gstatic.com
+fonts.gstatic.com
+i.ytimg.com
+www.icloud.com
+www.apple.com
+support.apple.com
+c.apple.com
+www.mozilla.org
+addons.mozilla.org
+s.yimg.com
+www.yahoo.com
+www.spotify.com
+open.spotify.com
+www.dropbox.com
+static.dropbox.com
+www.notion.so
+www.adobe.com
+zoom.us
+discord.com
+cdn.discordapp.com
+www.samsung.com
+www.nvidia.com
+www.intel.com
+cdn.jsdelivr.net
+fastly.jsdelivr.net
+unpkg.com
+ajax.googleapis.com
+fonts.googleapis.com
+"
+
+usage() {
+  cat <<EOF
+Reality SNI Candidate Tester
+
+Usage:
+  bash $0
+  bash $0 domains.txt
+
+Environment variables:
+  TIMEOUT=8
+  CONNECT_TIMEOUT=5
+
+Example:
+  TIMEOUT=10 CONNECT_TIMEOUT=5 bash $0
+EOF
+}
+
+clean_domains_from_file() {
+  local file="$1"
+
+  grep -v '^[[:space:]]*$' "$file" \
+    | grep -v '^[[:space:]]*#' \
+    | awk '{print $1}' \
+    | sort -u
+}
+
+get_domains() {
+  if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+    usage
+    exit 0
+  fi
+
+  if [ -n "${1:-}" ]; then
+    if [ ! -f "$1" ]; then
+      echo "Error: domain file not found: $1" >&2
+      exit 1
+    fi
+    clean_domains_from_file "$1"
+  else
+    echo "$DEFAULT_DOMAINS" \
+      | grep -v '^[[:space:]]*$' \
+      | awk '{print $1}' \
+      | sort -u
+  fi
+}
+
+check_dependencies() {
+  for cmd in curl sort awk mktemp; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      echo "Error: missing dependency: $cmd" >&2
+      exit 1
+    fi
+  done
+}
+
+test_domain() {
+  local domain="$1"
+
+  local result
+  result=$(
+    curl -o /dev/null -s \
+      --connect-timeout "$CONNECT_TIMEOUT" \
+      --max-time "$TIMEOUT" \
+      --http2 \
+      -w "%{time_connect} %{time_appconnect} %{time_total} %{http_code} %{ssl_verify_result}" \
+      "https://${domain}/" 2>/dev/null || true
+  )
+
+  if [ -z "$result" ]; then
+    echo "999999 ${domain} fail"
+    return
+  fi
+
+  local time_connect
+  local time_tls
+  local time_total
+  local http_code
+  local ssl_verify
+
+  time_connect=$(echo "$result" | awk '{print $1}')
+  time_tls=$(echo "$result" | awk '{print $2}')
+  time_total=$(echo "$result" | awk '{print $3}')
+  http_code=$(echo "$result" | awk '{print $4}')
+  ssl_verify=$(echo "$result" | awk '{print $5}')
+
+  if [ -z "$time_tls" ] || [ "$time_tls" = "0.000000" ]; then
+    echo "999999 ${domain} fail code=${http_code:-000}"
+    return
+  fi
+
+  local tls_ms
+  tls_ms=$(awk "BEGIN {printf \"%d\", $time_tls * 1000}")
+
+  local verify_status
+  if [ "$ssl_verify" = "0" ]; then
+    verify_status="verify_ok"
+  else
+    verify_status="verify_bad"
+  fi
+
+  echo "${tls_ms} ${domain} tls=${time_tls}s total=${time_total}s code=${http_code} ${verify_status}"
+}
+
+main() {
+  check_dependencies
+
+  local tmp
+  tmp=$(mktemp)
+
+  echo "Testing Reality SNI candidates..."
+  echo "Timeout: ${TIMEOUT}s, Connect timeout: ${CONNECT_TIMEOUT}s"
+  echo ""
+
+  while read -r domain; do
+    [ -z "$domain" ] && continue
+    test_domain "$domain" >> "$tmp"
+  done < <(get_domains "${1:-}")
+
+  echo "Result:"
+  echo "------------------------------------------------------------"
+  sort -n "$tmp"
+  echo "------------------------------------------------------------"
+  echo ""
+  echo "Tips:"
+  echo "  1. Prefer low TLS handshake time."
+  echo "  2. Prefer verify_ok."
+  echo "  3. Avoid fail results."
+  echo "  4. Run the test multiple times and choose stable domains."
+  echo "  5. For Reality, the final SNI must match server_name and handshake.server."
+
+  rm -f "$tmp"
+}
+
+main "${1:-}"
